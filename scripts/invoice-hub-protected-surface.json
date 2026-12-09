@@ -102,6 +102,7 @@
     "scripts/test-send-invoice-zapier-modern-owner-session.js",
     "scripts/test-invoice-hub-send-pdf.js",
     "scripts/test-invoice-hub-pdf-contract-total.js",
+    "scripts/test-invoice-hub-pdf-paid-to-date.js",
     "scripts/test-cancel-tenant-invoice-modern-owner-session.js",
     "scripts/test-record-tenant-payment-modern-owner-session.js",
     "scripts/test-invoice-hub-remaining-modern-owner-session.js",

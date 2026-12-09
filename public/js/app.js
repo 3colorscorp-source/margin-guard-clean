@@ -16803,11 +16803,12 @@ window.renderSupervisor = renderSupervisor;
 
   async function hubInvoicePdfPaidToDate(row) {
     const onThisInvoice = finiteNumber(row?.paid, finiteNumber(row?.project?.invoice?.receivedApplied, 0));
-    if (!hubRowIsProjectPaymentInvoice(row)) return onThisInvoice;
+    const usesProjectDeposit = hubRowIsProjectPaymentInvoice(row) || hubRowIsMaterialCostInvoice(row);
+    if (!usesProjectDeposit) return onThisInvoice;
     try {
       const totals = await hubRowResolveProjectPaymentTotals(row);
       const projectPaid = finiteNumber(totals && totals.paidToDate, NaN);
-      if (Number.isFinite(projectPaid) && projectPaid >= 0) return projectPaid;
+      if (Number.isFinite(projectPaid) && projectPaid >= 0) return Math.max(projectPaid, onThisInvoice);
     } catch (_err) {
       /* A missing project ledger must not invent a deposit. */
     }
