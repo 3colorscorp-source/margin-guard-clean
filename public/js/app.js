@@ -16801,6 +16801,23 @@ window.renderSupervisor = renderSupervisor;
     saveProjectInvoiceState(projectId, next, { skipTenantDraftSync: true });
   }
 
+  async function hubInvoicePdfPaidToDate(row) {
+    const onThisInvoice = finiteNumber(row?.paid, finiteNumber(row?.project?.invoice?.receivedApplied, 0));
+    if (!hubRowIsProjectPaymentInvoice(row)) return onThisInvoice;
+    try {
+      const totals = await hubRowResolveProjectPaymentTotals(row);
+      const projectPaid = finiteNumber(totals && totals.paidToDate, NaN);
+      if (Number.isFinite(projectPaid) && projectPaid >= 0) return projectPaid;
+    } catch (_err) {
+      /* A missing project ledger must not invent a deposit. */
+    }
+    return onThisInvoice;
+  }
+
+  function hubInvoicePdfRemainingBalance(row, extraDue) {
+    return finiteNumber(row?.balance, 0) + finiteNumber(extraDue, 0);
+  }
+
   async function buildHubInvoicePdfForSend(row) {
     const api = window.MgInvoicePdf;
     if (!api || typeof api.buildInvoicePdfPayload !== "function") return null;
@@ -16884,8 +16901,8 @@ window.renderSupervisor = renderSupervisor;
         contractTotalLabel: "Contract total",
         invoiceAmount:
           finiteNumber(row?.amount, finiteNumber(row?.project?.invoice?.baseAmount, 0)) + sendExtras.extraDue,
-        paidToDate: finiteNumber(row?.paid, finiteNumber(row?.project?.invoice?.receivedApplied, 0)),
-        remainingBalance: finiteNumber(row?.balance, 0) + sendExtras.extraDue,
+        paidToDate: await hubInvoicePdfPaidToDate(row),
+        remainingBalance: hubInvoicePdfRemainingBalance(row, sendExtras.extraDue),
         paymentInstructions
       });
     } catch (_err) {
