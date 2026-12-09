@@ -9,7 +9,7 @@ const { resolveTenantFromSession } = require("./_lib/tenant-for-session");
 const { hasOwnerSessionIdentity } = require("./_lib/owner-access");
 const { makePublicToken } = require("./_lib/public-token");
 const {
-  materialsReadyForInvoice,
+  materialsOnBalance,
   notesWithMaterials,
   notesWithBilledOn,
 } = require("./_lib/material-balance");
@@ -267,7 +267,83 @@ async function loadUniqueFolderPaidToDate(tenantId, members) {
   return sumContractPaidFromPayments(payments, excludedContractInvoiceIds(list));
 }
 
+async function resolveFolderScope(tenantId, source, projectId, quoteId) {
+  let pid = UUID_RE.test(projectId) ? projectId : "";
+  let qid = UUID_RE.test(quoteId) ? quoteId : "";
+  if (pid && qid) return { projectId: pid, quoteId: qid };
+  const match = SOURCE_INVOICE_RE.exec(invoiceNotesText(source));
+  const parentId = match && match[1] ? String(match[1]).trim() : "";
+  if (!UUID_RE.test(parentId)) return { projectId: pid, quoteId: qid };
+  try {
+    const rows = await supabaseRequest(
+      `invoices?id=eq.${encodeURIComponent(parentId)}&tenant_id=eq.${encodeURIComponent(tenantId)}&select=project_id,quote_id&limit=1`,
+      { method: "GET" }
+    );
+    const parent = Array.isArray(rows) ? rows[0] : null;
+    const parentProject = String(parent?.project_id || "").trim();
+    const parentQuote = String(parent?.quote_id || "").trim();
+    if (!pid && UUID_RE.test(parentProject)) pid = parentProject;
+    if (!qid && UUID_RE.test(parentQuote)) qid = parentQuote;
+  } catch (_err) {
+    /* Fall back to the ids already on this invoice. */
+  }
+  return { projectId: pid, quoteId: qid };
+}
+
+async function resolveCreateContractTotal(tenantId, source, quoteEmbed, projectId, quoteId) {
+  const quoteTotal = finiteMoney(quoteEmbed?.total, 0);
+  const direct = resolveContractTotal(source, quoteEmbed);
+  const childLike =
+    isProjectPaymentChildRow(source) || isMaterialCostInvoiceRow(source) || isChangeOrderInvoiceRow(source);
+  const members = await loadBillingGroupMembers({
+    tenantId,
+    current: source,
+    projectId: UUID_RE.test(projectId) ? projectId : "",
+    quoteId: UUID_RE.test(quoteId) ? quoteId : ""
+  });
+  let best = childLike ? quoteTotal : direct;
+  const quoteIds = new Set();
+  if (UUID_RE.test(quoteId)) quoteIds.add(quoteId);
+  members.forEach((row) => {
+    const memberQuote = String(row?.quote_id || "").trim();
+    if (UUID_RE.test(memberQuote)) quoteIds.add(memberQuote);
+    if (isMaterialCostInvoiceRow(row) || isChangeOrderInvoiceRow(row) || isProjectPaymentChildRow(row)) return;
+    const amount = finiteMoney(row?.amount, 0);
+    if (amount > best) best = amount;
+  });
+  for (const memberQuoteId of quoteIds) {
+    if (quoteEmbed?.id && String(quoteEmbed.id) === memberQuoteId && quoteTotal > best) {
+      best = quoteTotal;
+      continue;
+    }
+    if (quoteEmbed?.id && String(quoteEmbed.id) === memberQuoteId) continue;
+    try {
+      const rows = await supabaseRequest(
+        `quotes?id=eq.${encodeURIComponent(memberQuoteId)}&tenant_id=eq.${encodeURIComponent(tenantId)}&select=total&limit=1`,
+        { method: "GET" }
+      );
+      const total = finiteMoney(Array.isArray(rows) ? rows[0]?.total : 0, 0);
+      if (total > best) best = total;
+    } catch (_err) {
+      /* A missing quote total must not replace a contract we already have. */
+    }
+  }
+  return best;
+}
+
 async function resolveCreatePaidToDate(tenantId, source, { projectId, quoteId, invoiceId }) {
+  const scope = await resolveFolderScope(tenantId, source, projectId, quoteId);
+  if (scope.projectId || scope.quoteId) {
+    const members = await loadBillingGroupMembers({
+      tenantId,
+      current: source,
+      projectId: scope.projectId,
+      quoteId: scope.quoteId
+    });
+    if (Array.isArray(members) && members.length >= 2) {
+      return loadUniqueFolderPaidToDate(tenantId, members);
+    }
+  }
   if (isProjectPaymentChildRow(source)) {
     return sumLedgerPayments(tenantId, {
       projectId: "",
@@ -275,20 +351,9 @@ async function resolveCreatePaidToDate(tenantId, source, { projectId, quoteId, i
       invoiceId
     });
   }
-  if (isParentFolderCandidate(source)) {
-    const members = await loadBillingGroupMembers({
-      tenantId,
-      current: source,
-      projectId: UUID_RE.test(projectId) ? projectId : "",
-      quoteId: UUID_RE.test(quoteId) ? quoteId : ""
-    });
-    if (Array.isArray(members) && members.length >= 2) {
-      return loadUniqueFolderPaidToDate(tenantId, members);
-    }
-  }
   return sumLedgerPayments(tenantId, {
-    projectId: UUID_RE.test(projectId) ? projectId : "",
-    quoteId: UUID_RE.test(quoteId) ? quoteId : "",
+    projectId: scope.projectId,
+    quoteId: scope.quoteId,
     invoiceId
   });
 }
@@ -584,25 +649,39 @@ exports.handler = async (event) => {
           ? String(source.quote_id).trim()
           : "";
 
-    const contractTotal = resolveContractTotal(source, quoteEmbed);
+    const invoiceId = String(source.id).trim();
+    const rawProjectId = pickStr(source.project_id);
+    const scope = await resolveFolderScope(
+      tenantId,
+      source,
+      UUID_RE.test(rawProjectId) ? rawProjectId : "",
+      UUID_RE.test(quoteId) ? quoteId : ""
+    );
+    const contractTotal = await resolveCreateContractTotal(
+      tenantId,
+      source,
+      quoteEmbed,
+      scope.projectId,
+      scope.quoteId
+    );
     if (!(contractTotal > 0)) {
       return json(422, { ok: false, reason: "no_contract_total", error: "Could not resolve a contract total." });
     }
 
-    const invoiceId = String(source.id).trim();
-    const projectId = pickStr(source.project_id);
     const paidToDate = await resolveCreatePaidToDate(tenantId, source, {
-      projectId: UUID_RE.test(projectId) ? projectId : "",
-      quoteId: UUID_RE.test(quoteId) ? quoteId : "",
+      projectId: scope.projectId,
+      quoteId: scope.quoteId,
       invoiceId
     });
 
     const contractRemaining = Math.max(0, finiteMoney(contractTotal - paidToDate, 0));
     let materials = { amount: 0, lines: [], ids: [] };
-    if (UUID_RE.test(projectId)) {
-      const projectInvoices = await loadInvoicesByField(tenantId, "project_id", projectId);
-      materials = materialsReadyForInvoice(projectInvoices);
-    }
+    const materialRows = scope.projectId
+      ? await loadInvoicesByField(tenantId, "project_id", scope.projectId)
+      : scope.quoteId
+        ? await loadInvoicesByField(tenantId, "quote_id", scope.quoteId)
+        : [];
+    materials = materialsOnBalance(materialRows);
     const remainingBalance = finiteMoney(contractRemaining + materials.amount, 0);
     if (!(remainingBalance > 0)) {
       return json(422, {

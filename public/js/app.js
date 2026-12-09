@@ -17471,9 +17471,18 @@ window.renderSupervisor = renderSupervisor;
     return Math.max(0, Math.round((contractTotal - paid) * 100) / 100);
   }
 
+  function hubRowShouldUseProjectFolderTotals(row) {
+    if (hubDrawerRowUsesProjectFolderLedger(row)) return true;
+    const billingGroup = hubDrawerResolveBillingGroup(row);
+    const groupContract = hubBillingContractTotalForGroup(billingGroup);
+    const members = Array.isArray(billingGroup?.members) ? billingGroup.members : [];
+    if (!(groupContract > 0) || members.length < 2) return false;
+    return Boolean(hubRowIsBillingChildInvoice(row) || billingGroup?.currentIsChild);
+  }
+
   async function hubRowResolveProjectPaymentTotals(row) {
     const resolvedContract = hubRowResolvedProjectContractTotal(row);
-    if (hubDrawerRowUsesProjectFolderLedger(row)) {
+    if (hubRowShouldUseProjectFolderTotals(row)) {
       const pack = await fetchHubDrawerFolderLedgerPack(row);
       if (pack && Number.isFinite(pack.netSum)) {
         const contractTotal = Math.max(
@@ -17516,17 +17525,24 @@ window.renderSupervisor = renderSupervisor;
   }
 
   function hubProjectPaymentTotalsFrom(row, contractTotal, paidToDate) {
-    const materials = hubMaterialsPendingForNewInvoice(row);
+    const split = hubMaterialBalanceSplit(row);
+    const lines = [];
+    (split.includedRows || []).forEach((bill) => {
+      const parsed = hubMaterialBillLines(bill);
+      if (parsed.length) parsed.forEach((line) => lines.push(line));
+      else lines.push(hubBillingDisplayLabel(bill));
+    });
+    const materialsAmount = finiteNumber(split.included, 0);
     const remainingBalance = Math.max(
       0,
-      Math.round((finiteNumber(contractTotal, 0) - finiteNumber(paidToDate, 0) + materials.amount) * 100) / 100
+      Math.round((finiteNumber(contractTotal, 0) - finiteNumber(paidToDate, 0) + materialsAmount) * 100) / 100
     );
     return {
       contractTotal,
       paidToDate,
       remainingBalance,
-      materialsOnBalance: materials.amount,
-      materialLines: materials.lines,
+      materialsOnBalance: materialsAmount,
+      materialLines: lines,
     };
   }
 
@@ -19300,14 +19316,17 @@ window.renderSupervisor = renderSupervisor;
   function hubMaterialBalanceSplit(row) {
     const group = hubDrawerResolveBillingGroup(row);
     const readyRows = [];
+    const includedRows = [];
     let ready = 0;
     let included = 0;
     (group.members || []).forEach((member) => {
       if (!hubRowMaterialBillForBalance(member)) return;
       const due = hubRowInvoiceScopedBalance(member);
       if (!(due > 0)) return;
-      if (HUB_INCLUDED_IN_BALANCE_RE.test(hubRowNotesText(member))) included += due;
-      else {
+      if (HUB_INCLUDED_IN_BALANCE_RE.test(hubRowNotesText(member))) {
+        included += due;
+        includedRows.push(member);
+      } else {
         ready += due;
         readyRows.push(member);
       }
@@ -19316,6 +19335,7 @@ window.renderSupervisor = renderSupervisor;
       ready: Math.round(ready * 100) / 100,
       included: Math.round(included * 100) / 100,
       readyRows,
+      includedRows,
     };
   }
 
@@ -19398,11 +19418,18 @@ window.renderSupervisor = renderSupervisor;
         if (bill.project && bill.project.invoice) bill.project.invoice.notes = next;
       }
       renderHubDrawerMaterialsReady(row, settings);
-      const pack = hubDrawerFolderLedgerPackCache.pack;
-      const contractTotal =
-        pack && Number.isFinite(pack.contractTotal)
-          ? pack.contractTotal
-          : Math.max(finiteNumber(row.projectContractTotal, 0), 0);
+      const rowKey = $("hubDrawer")?.dataset.hubDrawerRowKey || "";
+      let pack =
+        hubDrawerFolderLedgerPackCache.rowKey === rowKey ? hubDrawerFolderLedgerPackCache.pack : null;
+      if (!(pack && Number.isFinite(pack.netSum)) && hubRowShouldUseProjectFolderTotals(row)) {
+        pack = await fetchHubDrawerFolderLedgerPack(row);
+        if (rowKey && pack) hubDrawerFolderLedgerPackCache = { rowKey, pack };
+      }
+      const contractTotal = Math.max(
+        hubRowResolvedProjectContractTotal(row),
+        pack && Number.isFinite(pack.contractTotal) ? pack.contractTotal : 0,
+        0
+      );
       const paid =
         pack && Number.isFinite(pack.netSum)
           ? pack.netSum
@@ -19474,11 +19501,11 @@ window.renderSupervisor = renderSupervisor;
     const contractTotal = hubRowResolvedProjectContractTotal(row);
     const localPaid = finiteNumber(row.depositApplied, 0) + finiteNumber(row.receivedApplied, 0);
     const ledgerApiOk = hubRowCanRecordLedgerPayment(row) || useFolderLedger;
-    const materialSplit = hubMaterialBalanceSplit(row);
+    const previewTotals = hubProjectPaymentTotalsFrom(row, contractTotal, localPaid);
     const paidLabel = ledgerApiOk ? "…" : money(localPaid, settings.currency);
     const remainingLabel = ledgerApiOk
       ? "…"
-      : money(Math.max(0, contractTotal - localPaid + materialSplit.included), settings.currency);
+      : money(previewTotals.remainingBalance, settings.currency);
 
     if ($("hubDrawerStats")) {
       $("hubDrawerStats").className = "supervisor-summary-grid hub-drawer-payment-stats";
@@ -19503,7 +19530,7 @@ window.renderSupervisor = renderSupervisor;
           <div class="title">Remaining balance</div>
           <div class="big" id="hubDrawerLedgerRemainingBig">${escapeHtml(remainingLabel)}</div>
           <div class="small" id="hubDrawerLedgerRemainingSub">${
-            materialSplit.included > 0.005
+            previewTotals.materialsOnBalance > 0.005
               ? "Contract balance plus materials"
               : useFolderLedger
                 ? "Original contract balance"
@@ -19546,7 +19573,7 @@ window.renderSupervisor = renderSupervisor;
           : await fetchHubDrawerLedgerPayments(row);
         const d = $("hubDrawer");
         if (!d || d.dataset.hubDrawerRowKey !== rowKey) return;
-        if (useFolderLedger) hubDrawerFolderLedgerPackCache = { rowKey, pack };
+        if (useFolderLedger || childUsesProjectContract) hubDrawerFolderLedgerPackCache = { rowKey, pack };
         const paidEl = $("hubDrawerLedgerPaidBig");
         const remEl = $("hubDrawerLedgerRemainingBig");
         const lb = $("hubDrawerLedgerPaymentsBody");
